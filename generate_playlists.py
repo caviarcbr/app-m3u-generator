@@ -325,11 +325,20 @@ def generate_roku_m3u():
 
 def get_proxies(country_code):
     url = f"https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=10000&country={country_code}&ssl=all&anonymity=elite"
-    response = requests.get(url)
-    if response.status_code == 200:
+
+    try:
+        response = requests.get(url, timeout=15)
+        response.raise_for_status()
+
         proxy_list = response.text.splitlines()
-        return [f"socks4://{proxy}" for proxy in proxy_list]
-    else:
+        proxies = [f"socks4://{proxy}" for proxy in proxy_list]
+
+        logger.info(f"Retrieved {len(proxies)} proxies from ProxyScrape.")
+        return proxies
+
+    except requests.RequestException as e:
+        logger.warning(f"Unable to retrieve proxies from ProxyScrape: {e}")
+        logger.info("Continuing without proxies.")
         return []
 
 def fetch_channel_list(proxy, retries=3):
@@ -362,14 +371,38 @@ def fetch_channel_list(proxy, retries=3):
         except: continue
     return []
 
+def get_tubi_categories(json_data):
+    content_ids_by_container = json_data.get('epg', {}).get('contentIdsByContainer', [])
+
+    if isinstance(content_ids_by_container, dict):
+        containers = content_ids_by_container.values()
+    elif isinstance(content_ids_by_container, list):
+        containers = content_ids_by_container
+    else:
+        logger.warning(
+            f"Unexpected Tubi contentIdsByContainer type: "
+            f"{type(content_ids_by_container).__name__}"
+        )
+        return
+
+    for container in containers:
+        if isinstance(container, list):
+            yield from container
+        elif isinstance(container, dict):
+            yield container
+
 def create_group_mapping(json_data):
     group_mapping = {}
-    content_ids_by_container = json_data.get('epg', {}).get('contentIdsByContainer', {})
-    for container_list in content_ids_by_container.values():
-        for category in container_list:
-            group_name = category.get('name', 'Other')
-            for content_id in category.get('contents', []):
-                group_mapping[str(content_id)] = group_name
+
+    for category in get_tubi_categories(json_data):
+        if not isinstance(category, dict):
+            continue
+
+        group_name = category.get('name', 'Other')
+
+        for content_id in category.get('contents', []):
+            group_mapping[str(content_id)] = group_name
+
     return group_mapping
 
 def fetch_epg_data(channel_list):
@@ -438,10 +471,12 @@ def generate_tubi_m3u():
     if not json_data: return
 
     channel_list = []
-    content_ids_by_container = json_data.get('epg', {}).get('contentIdsByContainer', {})
-    for container_list in content_ids_by_container.values():
-        for category in container_list:
-            channel_list.extend(category.get('contents', []))
+
+    for category in get_tubi_categories(json_data):
+        if not isinstance(category, dict):
+            continue
+
+        channel_list.extend(category.get('contents', []))
 
     epg_data = fetch_epg_data(channel_list)
     if epg_data:
